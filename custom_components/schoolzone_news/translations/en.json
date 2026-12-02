@@ -51,5 +51,15 @@
     "error": {
       "no_streams": "Pick at least one news stream."
     }
+  },
+  "issues": {
+    "check_failing": {
+      "title": "SchoolZone News can't check for new posts",
+      "description": "The last checks of SchoolZone failed. The last error was: {error}\\n\\nThe last successful check was {last_success}. The dashboard keeps showing the posts from then. This clears by itself once a check works; you can also press **Check now** on the SchoolZone device. If it doesn't clear, download the diagnostics from the integration's menu."
+    },
+    "layout_changed": {
+      "title": "SchoolZone's news page can't be read",
+      "description": "SchoolZone answered, but no announcements could be read in any stream. Either SchoolZone is showing a maintenance page or Edmonton Public Schools changed the page layout.\\n\\nThe posts and files from the last good check ({last_success}) are kept. If this lasts more than a day, download the diagnostics from the integration's menu: they include the start of the page that couldn't be read, which is what's needed to update the integration."
+    }
   }
 }

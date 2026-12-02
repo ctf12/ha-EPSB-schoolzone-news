@@ -7,14 +7,28 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import date, datetime
 from urllib.parse import urljoin
 
 import aiohttp
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-from .const import BASE_URL, LOGIN_PAGE, LOGIN_POST, NEWS_PAGE, NEWS_URL
+from .const import (
+    BASE_URL,
+    DOWNLOAD_TIMEOUT,
+    LOGIN_PAGE,
+    LOGIN_POST,
+    NEWS_PAGE,
+    NEWS_URL,
+    REQUEST_TIMEOUT,
+    UNPARSED_SNIPPET_CHARS,
+)
+
+_TIMEOUT = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)
+# A request that hangs raises TimeoutError, which isn't a ClientError.
+_NETWORK_ERRORS = (aiohttp.ClientError, TimeoutError)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,7 +68,10 @@ class Announcement:
     html: str
     links: list[dict[str, str]] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
-    image: str | None = None
+    image: str | None = None  # first image, kept for older automations
+    images: list[str] = field(default_factory=list)
+    # Downloaded copies of the post's PDFs and images, filled in by the coordinator.
+    files: list[dict] = field(default_factory=list)
     sort_key: int = 0
 
     def as_dict(self) -> dict:
@@ -71,7 +88,8 @@ class Announcement:
     def from_storage(cls, data: dict) -> Announcement:
         data = dict(data)
         data["attachments"] = [Attachment(**a) for a in data.get("attachments", [])]
-        return cls(**data)
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def looks_like_login_page(html: str) -> bool:
@@ -130,7 +148,7 @@ def parse_news(html: str) -> list[Announcement]:
         # Body = first direct row after the dateline row that isn't the attachments row.
         rows = [r for r in div.find_all("div", class_="row", recursive=False)]
         body_col: Tag | None = None
-        image: str | None = None
+        images: list[str] = []
         for row in rows:
             if row.get("id") == "attachmentDiv":
                 continue
@@ -140,9 +158,13 @@ def parse_news(html: str) -> list[Announcement]:
             if not cols:
                 continue
             body_col = cols[0]
-            img = row.find("img")
-            if img and img.get("src"):
-                image = urljoin(BASE_URL, img["src"])
+            # Pictures sit in the body text or in a column beside it.
+            for img in row.find_all("img"):
+                src = (img.get("src") or "").strip()
+                if src and not src.startswith("data:"):
+                    url = urljoin(BASE_URL, src)
+                    if url not in images:
+                        images.append(url)
             break
 
         text = _html_to_text(body_col) if body_col else ""
@@ -180,7 +202,8 @@ def parse_news(html: str) -> list[Announcement]:
                 html=body_html,
                 links=links,
                 attachments=attachments,
-                image=image,
+                image=images[0] if images else None,
+                images=images,
                 sort_key=sort_key,
             )
         )
@@ -197,6 +220,20 @@ def parse_news(html: str) -> list[Announcement]:
     return items
 
 
+@dataclass
+class Download:
+    data: bytes
+    content_type: str
+    filename: str | None  # from Content-Disposition, if SchoolZone sent one
+
+
+class SchoolZoneTooLarge(SchoolZoneError):
+    """A file was bigger than the download limit."""
+
+
+_DISPOSITION_RE = re.compile(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", re.IGNORECASE)
+
+
 class SchoolZoneClient:
     """Minimal session-based client."""
 
@@ -205,11 +242,13 @@ class SchoolZoneClient:
         self._username = username
         self._password = password
         self._logged_in = False
+        # For diagnostics: the start of any news page that had no readable announcements.
+        self.unparsed: dict[str, str] = {}
 
     async def login(self) -> None:
         try:
             # Prime cookies (ColdFusion session) before posting the form.
-            async with self._session.get(LOGIN_PAGE, headers=_HEADERS) as resp:
+            async with self._session.get(LOGIN_PAGE, headers=_HEADERS, timeout=_TIMEOUT) as resp:
                 await resp.text()
             data = {
                 "userID": self._username,
@@ -219,12 +258,12 @@ class SchoolZoneClient:
             }
             headers = {**_HEADERS, "Referer": LOGIN_PAGE, "Origin": BASE_URL}
             async with self._session.post(
-                LOGIN_POST, data=data, headers=headers, allow_redirects=True
+                LOGIN_POST, data=data, headers=headers, allow_redirects=True, timeout=_TIMEOUT
             ) as resp:
                 html = await resp.text()
                 if resp.status >= 500:
                     raise SchoolZoneError(f"Sign-in failed: HTTP {resp.status}")
-        except aiohttp.ClientError as err:
+        except _NETWORK_ERRORS as err:
             raise SchoolZoneError(f"Could not reach SchoolZone: {err}") from err
 
         if looks_like_login_page(html):
@@ -240,13 +279,15 @@ class SchoolZoneClient:
             "Referer": f"{NEWS_PAGE}?type={news_type}",
         }
         try:
-            async with self._session.get(NEWS_URL, params=params, headers=headers) as resp:
+            async with self._session.get(
+                NEWS_URL, params=params, headers=headers, timeout=_TIMEOUT
+            ) as resp:
                 if resp.status in (401, 403):
                     raise SchoolZoneAuthError("Session expired")
                 if resp.status != 200:
                     raise SchoolZoneError(f"News request failed: HTTP {resp.status}")
                 return await resp.text()
-        except aiohttp.ClientError as err:
+        except _NETWORK_ERRORS as err:
             raise SchoolZoneError(f"Could not reach SchoolZone: {err}") from err
 
     async def fetch_news(self, news_type: str) -> list[Announcement]:
@@ -268,6 +309,57 @@ class SchoolZoneClient:
             await self.login()
             html = await self._get_news_html(news_type)
             if looks_like_login_page(html):
-                raise SchoolZoneAuthError("Could not stay signed in to SchoolZone")
+                raise SchoolZoneError("Could not stay signed in to SchoolZone")
 
-        return parse_news(html)
+        items = parse_news(html)
+        if not items and "news-item" not in html and len(html.strip()) > 500:
+            self.unparsed[news_type] = html[:UNPARSED_SNIPPET_CHARS]
+        else:
+            self.unparsed.pop(news_type, None)
+        return items
+
+    async def download(self, url: str, max_bytes: int) -> Download:
+        """Download a file SchoolZone serves behind sign-in (attachments, pictures)."""
+        if not url.startswith(BASE_URL + "/"):
+            raise SchoolZoneError("Only SchoolZone files are downloaded")
+        if not self._logged_in:
+            await self.login()
+        result = await self._get_file(url, max_bytes)
+        if result is None:  # signed out in the meantime
+            self._logged_in = False
+            await self.login()
+            result = await self._get_file(url, max_bytes)
+            if result is None:
+                raise SchoolZoneError("Could not stay signed in to SchoolZone")
+        return result
+
+    async def _get_file(self, url: str, max_bytes: int) -> Download | None:
+        headers = {**_HEADERS, "Accept": "*/*", "Referer": NEWS_PAGE}
+        try:
+            async with self._session.get(url, headers=headers, timeout=_DOWNLOAD_TIMEOUT) as resp:
+                if resp.status in (401, 403):
+                    return None
+                if resp.status != 200:
+                    raise SchoolZoneError(f"Download failed: HTTP {resp.status}")
+                length = resp.content_length
+                if length is not None and length > max_bytes:
+                    raise SchoolZoneTooLarge(f"File is {length} bytes")
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SchoolZoneTooLarge(f"File is over {max_bytes} bytes")
+                    chunks.append(chunk)
+                content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                disposition = resp.headers.get("Content-Disposition", "")
+        except _NETWORK_ERRORS as err:
+            raise SchoolZoneError(f"Could not reach SchoolZone: {err}") from err
+
+        data = b"".join(chunks)
+        if content_type.startswith("text/html") and looks_like_login_page(
+            data[:20000].decode("utf-8", "ignore")
+        ):
+            return None
+        m = _DISPOSITION_RE.search(disposition)
+        return Download(data=data, content_type=content_type, filename=m.group(1).strip() if m else None)

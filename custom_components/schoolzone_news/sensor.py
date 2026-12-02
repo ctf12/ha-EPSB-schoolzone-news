@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
+from datetime import datetime
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -23,8 +26,10 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     async_add_entities(
-        SchoolZoneNewsSensor(coordinator, entry.entry_id, news_type)
-        for news_type in coordinator.news_types
+        [
+            *(SchoolZoneNewsSensor(coordinator, entry.entry_id, t) for t in coordinator.news_types),
+            SchoolZoneLastCheckSensor(coordinator, entry.entry_id),
+        ]
     )
 
 
@@ -86,7 +91,48 @@ class SchoolZoneNewsSensor(CoordinatorEntity[SchoolZoneCoordinator], SensorEntit
                     "text": a.text,
                     "links": a.links,
                     "attachments": [{"name": x.name, "url": x.url} for x in a.attachments],
+                    # Local copies, served behind login: sign them (auth/sign_path) to use in <img>.
+                    "files": a.files,
                 }
                 for a in items[:MAX_ITEMS_IN_ATTRIBUTES]
             ],
         }
+
+
+class SchoolZoneLastCheckSensor(CoordinatorEntity[SchoolZoneCoordinator], SensorEntity):
+    """When SchoolZone was last read successfully, with the health of the checks as attributes."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Last successful check"
+    _attr_icon = "mdi:clock-check-outline"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: SchoolZoneCoordinator, entry_id: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_last_successful_check"
+        self._attr_device_info = device_info(entry_id)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.last_checked
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator
+        data = c.data or {}
+        kept = [f for items in data.values() for a in items for f in a.files]
+        return {
+            "last_attempt": c.last_attempt.isoformat() if c.last_attempt else None,
+            "last_error": c.last_error,
+            "consecutive_failures": c.consecutive_failures,
+            "next_check": c.next_check.isoformat(),
+            "posts": {t: len(items) for t, items in data.items()},
+            "files_kept": len(kept),
+            "files_size_mb": round(sum(f.get("size") or 0 for f in kept) / 1048576, 1),
+        }
+

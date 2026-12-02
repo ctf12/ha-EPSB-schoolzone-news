@@ -36,3 +36,22 @@ def last_slot(now: datetime, weekday_times: list[time]) -> datetime:
         if slots:
             return max(slots)
     return now - timedelta(days=8)
+
+
+def next_slot(now: datetime, weekday_times: list[time]) -> datetime:
+    """The next scheduled check after ``now``."""
+    for ahead in range(8):
+        day = now.date() + timedelta(days=ahead)
+        slots = [
+            datetime.combine(day, t, tzinfo=now.tzinfo)
+            for t in times_for_day(day, weekday_times)
+        ]
+        slots = [s for s in slots if s > now]
+        if slots:
+            return min(slots)
+    return now + timedelta(days=8)
+
+
+def previous_slot(now: datetime, weekday_times: list[time]) -> datetime:
+    """The scheduled check before the most recent one."""
+    return last_slot(last_slot(now, weekday_times) - timedelta(seconds=1), weekday_times)
